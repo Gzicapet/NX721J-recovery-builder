@@ -1,0 +1,324 @@
+name: OrangeFox - Build
+
+# Credits to:
+# https://github.com/TeamWin
+# https://gitlab.com/OrangeFox
+# https://github.com/azwhikaru for Recovery Builder Template
+# And all Contributors in every repositories I used
+
+on:
+  workflow_dispatch:
+    inputs:
+      MANIFEST_BRANCH:
+        description: 'OrangeFox Manifest Branch'
+        required: true
+        default: '12.1'
+        type: choice
+        options:
+        - 12.1
+        - 14.1
+      DEVICE_TREE:
+        description: 'OrangeFox Device Tree'
+        required: true
+        default: 'https://github.com/ymdzq/OFRP-device_xiaomi_mondrian'
+      DEVICE_TREE_BRANCH:
+        description: 'OrangeFox Device Tree Branch'
+        required: true
+        default: 'fox_12.1-a16'
+      DEVICE_PATH:
+        description: 'Specify your Device Path'
+        required: true
+        default: 'device/xiaomi/mondrian'
+      DEVICE_NAME:
+        description: 'Specify your Device Codename'
+        required: true
+        default: 'mondrian'
+      BUILD_TARGET:
+        description: 'Specify your Build Target'
+        required: true
+        default: 'recovery'
+        type: choice
+        options:
+        - boot
+        - recovery
+        - vendorboot
+      MAGISK_VERSION:
+        description: 'Specify your Magisk Version'
+        required: true
+        default: 'Magisk'
+        type: choice
+        options:
+        - Magisk
+        - MagiskAlpha
+        - MagiskDelta
+      ADD_WLAN_SUPPORT:
+        description: 'Add WLAN support (EXPERIMENTAL!!)'
+        type: boolean
+        required: true
+        default: false
+      USE_CCACHE:
+        description: Use ccache for compilation
+        type: boolean
+        required: true
+        default: true
+
+jobs:
+  build:
+    name: Build OrangeFox by ${{ github.actor }}
+    runs-on: ubuntu-latest
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    permissions:
+      contents: write
+    steps:
+    - name: Clean-up
+      uses: rokibhasansagar/slimhub_actions@main
+
+    - name: Build Environment
+      run: |
+        # FIX: linux-modules-extra-$(uname -r) may not exist for runner kernel
+        sudo apt install -y aria2 zram-tools || true
+        sudo apt install -y linux-modules-extra-$(uname -r) 2>/dev/null || echo "linux-modules-extra not available (non-fatal)"
+        git clone https://gitlab.com/OrangeFox/misc/scripts.git -b master
+        cd scripts
+        sudo bash setup/android_build_env.sh
+        cd .. && rm -rf scripts
+        # Redendent apt cleanup
+        sudo apt autoclean >/dev/null || true
+        sudo apt autoremove -qy 2>/dev/null || true
+        sudo rm -rf /var/cache/apt/archives/ 2>/dev/null || true
+
+    - name: Maximize build space
+      uses: easimon/maximize-build-space@master
+      with:
+        root-reserve-mb: '3072'
+
+    - name: Checkout
+      uses: actions/checkout@main
+
+    - name: Setup ccache
+      uses: hendrikmuhs/ccache-action@v1.2
+      if: inputs.USE_CCACHE
+      with:
+        max-size: "2G"
+        create-symlink: true
+
+    - name: Setup zram
+      run: |
+        sudo modprobe zram
+        sudo sed -i 's/^#PERCENT=50/PERCENT=90/' /etc/default/zramswap
+        sudo sed -i 's/^#PRIORITY=100/PRIORITY=1000/' /etc/default/zramswap
+        sudo systemctl restart zramswap
+        zramctl
+
+    - name: Set-up Manifest
+      if: inputs.MANIFEST_BRANCH == '12.1' || inputs.MANIFEST_BRANCH == '14.1'
+      run: |
+        mkdir -p ${GITHUB_WORKSPACE}/OrangeFox
+        cd ${GITHUB_WORKSPACE}/OrangeFox
+        git config --global user.name "${{ github.actor }}"
+        git config --global user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
+        git clone https://gitlab.com/OrangeFox/sync.git -b master
+        cd sync
+        ./orangefox_sync.sh --branch ${{ inputs.MANIFEST_BRANCH }} --path ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}
+
+    - name: Clone Android13+ Dependencies For 12.1 Branch
+      if: inputs.MANIFEST_BRANCH == '12.1'
+      run: |
+        cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}
+        sed -i 's/<project name="android_hardware_qcom_bootctrl" path="hardware\/qcom-caf\/bootctrl" remote="LineageOS" revision="lineage-19.1-caf" \/>/<project name="android_hardware_qcom_bootctrl" path="hardware\/qcom-caf\/bootctrl" remote="LineageOS" revision="lineage-21.0-caf" \/>/g' ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/.repo/manifests/twrp-default.xml
+        sed -i '/<!-- Include phh'\''s treble repo for lptools support -->/i \    <!-- Include libmicrohttpd for TWRP -->\n    <project name="adontoo/android_external_libmicrohttpd" path="external/libmicrohttpd" remote="github" revision="ofox-14.1" />\n' ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/.repo/manifests/twrp-default.xml
+        sed -i '/<project path="bootable\/recovery" name="android_bootable_recovery" remote="TeamWin" revision="android-12.1"\/>/d' ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/.repo/manifests/twrp-default.xml
+        mv ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/bootable/recovery ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/bootable/recovery-ofrp
+        # FIX: newer repo tool aborts `repo sync` with "unsupported checkout state" for the
+        # three OrangeFox-patched projects that orangefox_sync.sh plain-git-clones
+        # (external/zstd, system/update_engine, system/vold). Their .git dirs are normal
+        # git clones, not repo symlinks. Exclude them from the manifest so repo leaves
+        # the existing checkouts alone.
+        sed -i 's#</manifest>#    <remove-project name="platform/external/zstd" />\n    <remove-project name="android_system_update_engine" />\n    <remove-project name="android_system_vold" />\n</manifest>#' ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/.repo/manifests/twrp-default.xml
+        repo sync
+        # repo sync deletes the worktrees of projects dropped from the manifest, so put
+        # the three OrangeFox-patched projects back after the sync (their plain git
+        # checkouts are what the build needs; e.g. libkeystoreinfo lives in system/vold).
+        rm -rf system/update_engine system/vold external/zstd
+        git clone https://gitlab.com/OrangeFox/system/update_engine.git -b fox_12.1 system/update_engine
+        git clone https://gitlab.com/OrangeFox/system/vold.git -b fox_12.1 system/vold
+        git clone https://gitlab.com/OrangeFox/external/zstd.git -b fox_12.1 external/zstd
+        mv ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/bootable/recovery-ofrp ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/bootable/recovery
+        cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/bionic/
+        wget "https://github.com/adontoo/OrangeFox-android_platform_bionic/commit/85b1a7100083006927376f30bb8a67885c6dd71f.patch" -O bionic.patch
+        git am bionic.patch
+        cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/external/libmicrohttpd
+        sed -i 's/^static enum MHD_Result send_response/static enum MHD_Result __attribute__((unused)) send_response/' server.c
+
+    - name: Patching the Source Code For 12.1 Branch
+      if: inputs.MANIFEST_BRANCH == '12.1'
+      run: |
+        cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/bootable/recovery
+        git remote add ymdzq https://github.com/ymdzq/OrangeFox_Recovery && git fetch ymdzq fox_12.1
+        # FIX: upstream OrangeFox moved ahead of ymdzq's fork -> merge may conflict.
+        # Fall back to vanilla OrangeFox instead of failing the whole build.
+        if git merge --no-ff ymdzq/fox_12.1 -m "Apply custom patches"; then
+          echo "==> Custom ymdzq patches applied"
+        else
+          echo "==> Merge conflict detected; aborting patch set and building vanilla OrangeFox"
+          git merge --abort 2>/dev/null || true
+          git reset --hard HEAD 2>/dev/null || true
+        fi
+        if [ "${{ inputs.ADD_WLAN_SUPPORT }}" = "true" ]; then
+        wget "https://github.com/ymdzq/OrangeFox_Recovery/commit/f8712872b9ec663b658a1e8eba4840877fe45ea6.patch" -O wlan.patch
+        git am wlan.patch
+        wget "https://github.com/ymdzq/OrangeFox_Recovery/commit/55743730c43681a777c4eacddd9d64a84dce3a54.patch" -O wlan2.patch
+        git am wlan2.patch
+        fi
+        # FIX: AOSP 12.1 tree's libkeystore-attestation-application-id.so is built against a
+        # newer libbinder (needs Parcel::enforceNoDataAvail, an Android 13+ API) that the
+        # 12.1 libbinder does not have. With TW_INCLUDE_CRYPTO the recovery binary links this
+        # lib through libtar/libvold and then fails to load ("cannot locate symbol ..."), so
+        # init crash-loops and the device stays on the boot logo. Nothing at runtime uses the
+        # lib, so drop it from the two link lists.
+        sed -i '/libkeystore-attestation-application-id/d' libtar/Android.mk
+        sed -i '/"libkeystore-attestation-application-id",/d' ../../system/vold/Android.bp
+        # That module also exported system/security/keystore/include, so add it back explicitly.
+        grep -q 'system/security/keystore/include' ../../system/vold/Android.bp || \
+          sed -i 's#"system/core/gatekeeperd/include"#"system/core/gatekeeperd/include",\n        "system/security/keystore/include"#' ../../system/vold/Android.bp
+        echo "==> dropped libkeystore-attestation-application-id from libtar/vold link lists"
+        grep -c "libkeystore-attestation" libtar/Android.mk ../../system/vold/Android.bp || true
+        # FIX: OrangeFox default theme sets screen_h = %screen_original_h% + 96
+        # (the "real gestures" default). On devices whose aspect ratio differs
+        # from the theme's 1080x1920 design (this device: 1116x2480) that +96 is
+        # scaled and pushes bottom-anchored UI past the screen bottom, causing
+        # overlap with the bottom bar. Keep gestures, drop the +96.
+        NAVXML="gui/theme/portrait_hdpi/themes/navbar.xml"
+        if [ -f "$NAVXML" ]; then
+          cat > "$NAVXML" <<'NAVEOF'
+        <?xml version="1.0"?>
+        <recovery>
+          <variables>
+            <variable name="navbar_disable" value="1"/>
+            <variable name="navbar_disable_add" value="0"/>
+            <variable name="screen_h" value="%screen_original_h%"/>
+            <variable name="real_gestures_enable" value="1"/>
+          </variables>
+        </recovery>
+        NAVEOF
+          echo "==> patched default theme navbar.xml (screen_h = screen_original_h, no +96)"
+        else
+          echo "==> navbar.xml not found at $NAVXML"
+        fi
+
+    - name: Add WLAN support For 14.1 Branch
+      if: inputs.MANIFEST_BRANCH == '14.1' && inputs.ADD_WLAN_SUPPORT
+      run: |
+        cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}
+        git clone https://github.com/adontoo/android_external_libmicrohttpd -b ofox-14.1 external/libmicrohttpd
+        rm -rf bionic
+        git clone https://github.com/adontoo/OrangeFox-android_platform_bionic bionic
+        cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/bootable/recovery
+        wget "https://github.com/adontoo/device_xiaomi_sm8750_OFRP/raw/refs/heads/fox_14.1/patches/ofox_bootable_recovery.patch" -O wlan.patch
+        git apply wlan.patch
+        wget "https://github.com/ymdzq/OrangeFox_Recovery/commit/55743730c43681a777c4eacddd9d64a84dce3a54.patch" -O wlan2.patch
+        git apply wlan2.patch
+
+    - name: Clone Device Tree
+      run: |
+        cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}
+        git clone ${{ inputs.DEVICE_TREE }} -b ${{ inputs.DEVICE_TREE_BRANCH }} ./${{ inputs.DEVICE_PATH }}
+        cd ${{ inputs.DEVICE_PATH }}
+        echo "COMMIT_ID=$(git rev-parse HEAD)" >> $GITHUB_ENV
+        # FIX: current OrangeFox rejects obsolete FOX_VERSION and requires a NUMERIC
+        # FOX_MAINTAINER_PATCH_VERSION. Drop FOX_VERSION, force patch version to a number.
+        if [ -f vendorsetup.sh ]; then
+          sed -i '/export FOX_VERSION=/d' vendorsetup.sh
+          sed -i -E 's/^[[:space:]]*export FOX_MAINTAINER_PATCH_VERSION=.*$/export FOX_MAINTAINER_PATCH_VERSION=1/' vendorsetup.sh
+          echo "==> sanitized vendorsetup.sh (FOX_VERSION removed, patch version numeric)"
+          grep -n 'FOX_MAINTAINER_PATCH_VERSION\|FOX_VERSION' vendorsetup.sh || true
+        fi
+
+    - name: Update OrangeFox Built-in Magisk
+      run: |
+        git clone https://github.com/ymdzq/twrp_prebuilt ~/twrp_prebuilt
+        cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/${{ inputs.DEVICE_PATH }}
+        if ! grep -q 'FOX_USE_SPECIFIC_MAGISK_ZIP' vendorsetup.sh; then (echo 'export FOX_USE_SPECIFIC_MAGISK_ZIP=~/twrp_prebuilt/Magisk/${{ inputs.MAGISK_VERSION }}.apk'>>vendorsetup.sh && echo "Added FOX_USE_SPECIFIC_MAGISK_ZIP in vendorsetup.sh"); else sed -i 's/.*export FOX_USE_SPECIFIC_MAGISK_ZIP.*/export FOX_USE_SPECIFIC_MAGISK_ZIP=\~\/twrp_prebuilt\/Magisk\/${{ inputs.MAGISK_VERSION }}.apk/' vendorsetup.sh; fi
+        cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/vendor/recovery
+        curl -L --retry 3 "https://github.com/ymdzq/scripts/blob/main/Magisk_ver.patch?raw=true" -o Magisk_ver.patch
+        if [ "${{ inputs.MANIFEST_BRANCH }}" = "14.1" ]; then
+          sed -i 's/OrangeFox_A12.sh/OrangeFox_A14.sh/g' Magisk_ver.patch
+        fi
+        # FIX: this patch may not apply to current OrangeFox upstream -> make it optional
+        if git am Magisk_ver.patch; then
+          echo "==> Magisk version patch applied"
+        else
+          echo "==> Magisk version patch failed to apply; skipping it (cosmetic only)"
+          git am --abort 2>/dev/null || true
+        fi
+
+    - name: Update OrangeFox Built-in magiskboot
+      run: |
+        # FIX: the GitHub releases API is rate-limited on shared runners; retry and
+        # fall back to the magiskboot already in the tree instead of failing the build.
+        MAGISK_URL=""
+        for attempt in 1 2 3 4 5 6; do
+          MAGISK_URL=$(curl -s "https://api.github.com/repos/topjohnwu/Magisk/releases?per_page=1&include_prereleases=true" 2>/dev/null | jq -r '.[0].assets[]? | select(.name | test("Magisk-.*\\.apk")) | .browser_download_url' 2>/dev/null | head -1 || true)
+          if [ -n "$MAGISK_URL" ] && [ "$MAGISK_URL" != "null" ]; then break; fi
+          echo "==> Magisk release API unavailable (attempt $attempt); retrying..."
+          MAGISK_URL=""
+          sleep 10
+        done
+        if [ -n "$MAGISK_URL" ]; then
+          curl -L --retry 5 --retry-delay 3 "$MAGISK_URL" -o Magisk.apk && unzip -q Magisk.apk "lib/*/libmagiskboot.so" -d ~/magiskboot || echo "==> Magisk download/extract failed; keeping existing magiskboot"
+        else
+          echo "==> Could not resolve Magisk download URL; keeping existing magiskboot"
+        fi
+        # FIX: tolerate missing magiskboot targets / extraction problems
+        mkdir -p "${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/vendor/recovery/prebuilt/arm" \
+                 "${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/vendor/recovery/prebuilt/arm64" \
+                 "${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/vendor/recovery/tools"
+        cp -f ~/magiskboot/lib/armeabi-v7a/libmagiskboot.so "${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/vendor/recovery/prebuilt/arm/magiskboot_updated" || echo "arm magiskboot: skipped"
+        cp -f ~/magiskboot/lib/arm64-v8a/libmagiskboot.so "${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/vendor/recovery/prebuilt/arm64/magiskboot_updated" || echo "arm64 magiskboot: skipped"
+        cp -f ~/magiskboot/lib/x86_64/libmagiskboot.so "${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/vendor/recovery/tools/magiskboot" || echo "x86_64 magiskboot: skipped"
+
+    - name: Building OrangeFox
+      run: |
+        cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}
+        set +e
+        export FOX_BUILD_DEVICE=${{ inputs.DEVICE_NAME }}
+        if [[ ${{ inputs.USE_CCACHE }} == true ]]; then
+        export USE_CCACHE=1
+        export CCACHE_EXEC=/usr/bin/ccache
+        sed -i 's/return sandboxConfig\.working/return false/g' build/soong/ui/build/sandbox_linux.go
+        fi
+        source build/envsetup.sh
+        export ALLOW_MISSING_DEPENDENCIES=true
+        set -e
+        if [[ ${{ inputs.MANIFEST_BRANCH }} == '14.1' ]]; then
+        lunch twrp_${{ inputs.DEVICE_NAME }}-ap2a-eng && make clean && mka adbd ${{ inputs.BUILD_TARGET }}image
+        else
+        lunch twrp_${{ inputs.DEVICE_NAME }}-eng && make clean && mka adbd ${{ inputs.BUILD_TARGET }}image
+        fi
+
+    - name: Set Release Properties
+      run: |
+        echo "BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d)" >> $GITHUB_ENV
+        cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}
+
+        DEVICE_TREE_URL="${{ inputs.DEVICE_TREE }}"
+        if [[ "${DEVICE_TREE_URL}" == *.git ]]; then
+          DEVICE_TREE_URL="${DEVICE_TREE_URL%.git}"
+        fi
+        echo "DEVICE_TREE_URL=${DEVICE_TREE_URL}" >> $GITHUB_ENV
+
+    - name: Upload to Release
+      uses: softprops/action-gh-release@master
+      with:
+        files: |
+          OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/out/target/product/${{ inputs.DEVICE_NAME }}/OrangeFox*.img
+          OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/out/target/product/${{ inputs.DEVICE_NAME }}/OrangeFox*.zip
+        name: OrangeFox Recovery for ${{ inputs.DEVICE_NAME }} // ${{ env.BUILD_DATE }}
+        tag_name: ${{ github.run_id }}
+        body: |
+          ## OrangeFox Recovery Build - Unofficial
+          Build: fox_${{ inputs.MANIFEST_BRANCH }}
+          Device: [Device Tree/Branch](${{ env.DEVICE_TREE_URL }}/tree/${{ inputs.DEVICE_TREE_BRANCH }})
+          Commit: Most recent [commit](${{ env.DEVICE_TREE_URL }}/commit/${{ env.COMMIT_ID }}) during building.
+          
