@@ -82,6 +82,7 @@ jobs:
         create-symlink: true
 
     - name: Setup zram
+      continue-on-error: true
       run: |
         sudo modprobe zram
         sudo sed -i 's/^#PERCENT=50/PERCENT=90/' /etc/default/zramswap
